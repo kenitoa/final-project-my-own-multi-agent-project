@@ -233,6 +233,10 @@ def specific_conclusion(pairs: tuple[tuple[int, int], ...], topic: str, message:
     return ""
 
 
+def instructional_hint(source: dict, exercise: dict) -> str:
+    return exercise["practice_hint"] if exercise["level"] == "advanced" else source["hint"]
+
+
 def write(state: State) -> dict:
     start = perf_counter()
     source, exercise = state["sources"][0], state["exercise"]
@@ -240,6 +244,7 @@ def write(state: State) -> dict:
     facts = {"rule": source["excerpt"], "conclusion": conclusion}
     emotion = state["emotion"]
     preference = state.get("explanation_preference")
+    hint = instructional_hint(source, exercise)
     opening = ""
     if emotion == "불안":
         opening = "틀릴까 걱정될 수 있어."
@@ -248,17 +253,19 @@ def write(state: State) -> dict:
     if preference == "example":
         support = source["example"]
     elif preference == "hint":
-        support = source["hint"]
+        support = hint
     elif state["uncertain"]:
         support = "생활 속 예와 한 단계 힌트 중 어느 쪽이 편해?"
     elif emotion == "불안":
-        support = source["hint"]
+        support = hint
     elif emotion == "좌절":
-        support = f"이번에는 한 가지만 해 보자. {source['hint']}"
+        support = f"이번에는 한 가지만 해 보자. {hint}"
     elif emotion == "지루함":
         support = "이번에는 짧은 퀴즈로 확인해 보자."
     else:
         support = source["example"]
+        if exercise["level"] == "advanced":
+            support = f"{support} 연습 문제는 이렇게 시작해 봐. {hint}"
     core = conclusion if conclusion == facts["rule"] else f"{facts['rule']} {conclusion}"
     question = f"{LEVEL_LABELS[exercise['level']]} 문제 · {exercise['prompt']}"
     reply = "\n\n".join(part for part in (opening, core, support, question, f"출처 · {source['reference']}") if part)
@@ -459,7 +466,8 @@ class TutorRuntime:
                 status = "answer_invalid" if code == "invalid_answer" else "answer_unavailable"
                 return {**self.public(state), "status": status, "error_code": code, "events": [*state["events"], check],
                         "feedback": raw.get("notice", CLARIFICATIONS.get(code, CLARIFICATIONS["backend_unavailable"]))}
-            feedback = "맞았어!" if raw["is_correct"] else f"한 번 더 살펴보자. {state['sources'][0]['hint']}"
+            hint = instructional_hint(state["sources"][0], state["exercise"])
+            feedback = "맞았어!" if raw["is_correct"] else f"한 번 더 살펴보자. {hint}"
             explanation = raw["assessment"]["explanation"]
             result = {"status": "graded", **raw, "feedback": f"{feedback} {explanation} {raw['history']['level_reason']}"}
             updates = {"status": "graded", "grade_result": result, "submitted_answer": answer, "events": [check], "history": raw["history"]}

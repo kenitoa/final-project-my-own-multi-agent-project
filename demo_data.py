@@ -35,6 +35,20 @@ EXERCISES = (
     ("I01", "improper_mixed", "basic", 4, "7/4를 대분수로 바꿔 보자. 예시처럼 자연수와 분수를 띄어 써 봐.", "1 3/4"),
     ("I02", "improper_mixed", "advanced", 4, "13/5를 대분수로 바꿔 보자. 자연수와 분수를 띄어 써 봐.", "2 3/5"),
 )
+PRACTICE_HINTS = {
+    "M01": "8조각 모두를 나타내는 숫자를 아래에 적는 것부터 시작해 봐.",
+    "M02": "전체 10조각에서 먹은 4조각을 빼고 남은 조각 수를 생각해 봐.",
+    "D01": "아래 숫자가 같은지 확인하고, 위 숫자 두 개만 비교해 봐.",
+    "D02": "세 분수의 아래 숫자가 모두 12인지 확인하고, 위 숫자 7, 5, 11을 비교해 봐.",
+    "N01": "똑같은 크기의 전체를 4조각으로 나눈 쪽과 8조각으로 나눈 쪽을 떠올려 봐.",
+    "N02": "아래 숫자 6, 9, 12 중 어느 쪽으로 나눌 때 한 조각이 가장 큰지 생각해 봐.",
+    "E01": "빵의 반쪽을 다시 두 조각으로 나눌 때 전체에서 고른 크기가 달라지는지 생각해 봐.",
+    "E02": "아래 숫자 4에 어떤 수를 곱해야 20이 되는지 먼저 찾아봐.",
+    "L01": "0은 시작점이야. 0에서 한 칸씩 이동하며 눈금을 세어 봐.",
+    "L02": "0과 1 사이에 똑같은 칸이 12개야. 한 칸이 전체의 얼마인지 먼저 생각해 봐.",
+    "I01": "전체 7개에서 조각 4개를 먼저 한 묶음으로 만들어 봐.",
+    "I02": "13개를 5개씩 묶을 때 남는 조각을 세어 봐.",
+}
 PRACTICE_EXPLANATIONS = {
     "M01": "전체가 8조각이고 그중 3조각을 고르니까 3/8이야.",
     "M02": "10조각에서 4조각을 먹으면 6조각이 남아서 6/10이야.",
@@ -127,7 +141,7 @@ def find_exercise(topic: str, level: str, grade: int) -> tuple | None:
 
 
 def public_exercise(row: tuple) -> dict:
-    return dict(exercise_id=row[0], topic=row[1], level=row[2], prompt=row[4])
+    return dict(exercise_id=row[0], topic=row[1], level=row[2], prompt=row[4], practice_hint=PRACTICE_HINTS[row[0]])
 
 
 def parse_fraction(value: str, *, mixed_only: bool = False, denominator_required: int | None = None) -> Fraction:
