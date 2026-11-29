@@ -1,8 +1,9 @@
 """Local web interface for the fractions tutor."""
 
 import argparse
+import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 import uvicorn
@@ -16,11 +17,37 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from config import DEFAULT_DB_PATH, DEFAULT_STUDENT_ID, MAX_QUESTION_LENGTH, QUESTIONS
-from demo_data import get_demo_history, set_demo_history
+from demo_data import PROFILES, get_demo_history, set_demo_history
 from tutor import TutorRuntime
 
 STATIC_DIR = Path(__file__).with_name("static")
 MAX_REQUEST_BYTES = 4096
+DEMO_STUDENTS = {student_id: grade for student_id, grade, _, _ in PROFILES}
+
+
+class ActiveStudent:
+    """Maintain one student-scoped MCP session in the local demo."""
+
+    def __init__(self, db_path, stack):
+        self.db_path = db_path
+        self.stack = stack
+        self.lock = asyncio.Lock()
+        self.student_id = DEFAULT_STUDENT_ID
+        self.tutor = None
+
+    async def select(self, student_id):
+        if self.tutor is not None and student_id == self.student_id:
+            return self.tutor
+        self.tutor = None
+        await self.stack.aclose()
+        try:
+            self.tutor = await self.stack.enter_async_context(
+                TutorRuntime(db_path=self.db_path, session_student_id=student_id),
+            )
+        except Exception as exc:
+            raise HTTPException(503, "학습 기록 연결을 열 수 없어요. 잠시 뒤에 다시 시도해 주세요.") from exc
+        self.student_id = student_id
+        return self.tutor
 
 
 def text_field(body, name, limit):
@@ -59,23 +86,40 @@ async def index(request):
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
-def demo_state(db_path):
+def demo_state(active):
     return {
-        "student_id": DEFAULT_STUDENT_ID,
-        "history": get_demo_history(db_path),
+        "student_id": active.student_id,
+        "history": get_demo_history(active.db_path, active.student_id),
+        "students": [{"student_id": student_id, "grade": grade} for student_id, grade in DEMO_STUDENTS.items()],
         "questions": list(QUESTIONS.values()),
     }
 
 
 async def demo(request):
-    db_path = request.app.state.db_path
+    active = request.app.state.active
+    level = None
     if request.method == "POST":
         body = await read_json(request)
         level = text_field(body, "level", 12)
         if level not in {"basic", "advanced"}:
             raise HTTPException(400, "가상 기록은 기초 또는 심화로 선택해 주세요.")
-        set_demo_history(db_path, level)
-    return JSONResponse(demo_state(db_path))
+    async with active.lock:
+        if level is not None:
+            if active.student_id != DEFAULT_STUDENT_ID:
+                raise HTTPException(409, "기초·심화 기록을 바꾸려면 S001을 먼저 연결해 주세요.")
+            set_demo_history(active.db_path, level)
+        return JSONResponse(demo_state(active))
+
+
+async def select_student(request):
+    body = await read_json(request)
+    student_id = text_field(body, "student_id", 16).upper()
+    if student_id not in DEMO_STUDENTS:
+        raise HTTPException(400, "시연에 등록된 가상 학생을 선택해 주세요.")
+    active = request.app.state.active
+    async with active.lock:
+        await active.select(student_id)
+        return JSONResponse(demo_state(active))
 
 
 async def ask(request):
@@ -85,7 +129,10 @@ async def ask(request):
     preference = body.get("preference")
     if preference not in (None, "example", "hint"):
         raise HTTPException(400, "생활 예 또는 한 단계 힌트를 선택해 주세요.")
-    result = await request.app.state.tutor.start(message, student_id, explanation_preference=preference)
+    active = request.app.state.active
+    async with active.lock:
+        tutor = await active.select(active.student_id)
+        result = await tutor.start(message, student_id, explanation_preference=preference)
     return JSONResponse(result)
 
 
@@ -95,10 +142,13 @@ async def review(request):
     decision = text_field(body, "decision", 12)
     if decision not in {"approve", "reject"}:
         raise HTTPException(400, "승인 또는 수정 요청을 선택해 주세요.")
-    try:
-        result = await request.app.state.tutor.resume(run_id, decision)
-    except (KeyError, ValueError) as exc:
-        raise HTTPException(409, "검토할 초안을 찾을 수 없어요. 질문을 다시 보내 주세요.") from exc
+    active = request.app.state.active
+    async with active.lock:
+        tutor = await active.select(active.student_id)
+        try:
+            result = await tutor.resume(run_id, decision)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(409, "검토할 초안을 찾을 수 없어요. 질문을 다시 보내 주세요.") from exc
     return JSONResponse(result)
 
 
@@ -106,19 +156,22 @@ async def submit_answer(request):
     body = await read_json(request)
     run_id = text_field(body, "run_id", 64)
     answer = text_field(body, "answer", 40)
-    try:
-        result = await request.app.state.tutor.submit_answer(run_id, answer)
-    except (KeyError, ValueError) as exc:
-        raise HTTPException(409, "문제를 승인한 뒤 답을 한 번 제출해 주세요.") from exc
+    active = request.app.state.active
+    async with active.lock:
+        tutor = await active.select(active.student_id)
+        try:
+            result = await tutor.submit_answer(run_id, answer)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(409, "문제를 승인한 뒤 답을 한 번 제출해 주세요.") from exc
     return JSONResponse(result)
 
 
 def create_app(db_path=DEFAULT_DB_PATH):
     @asynccontextmanager
     async def lifespan(app):
-        async with TutorRuntime(db_path=db_path) as tutor:
-            app.state.tutor = tutor
-            app.state.db_path = db_path
+        async with AsyncExitStack() as stack:
+            app.state.active = ActiveStudent(db_path, stack)
+            await app.state.active.select(DEFAULT_STUDENT_ID)
             yield
 
     return Starlette(
@@ -129,6 +182,7 @@ def create_app(db_path=DEFAULT_DB_PATH):
         routes=[
             Route("/", index),
             Route("/api/demo", demo, methods=["GET", "POST"]),
+            Route("/api/student", select_student, methods=["POST"]),
             Route("/api/ask", ask, methods=["POST"]),
             Route("/api/review", review, methods=["POST"]),
             Route("/api/answer", submit_answer, methods=["POST"]),

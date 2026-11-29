@@ -22,24 +22,32 @@ from langgraph.types import Command, interrupt
 
 import config
 from demo_data import initialize_demo_db
-from rag_tools import normalize, retrieve, target_denominator
+from rag_tools import equivalent_factor, normalize, outside_topic, retrieve, target_denominators
 
 
 MCP_TOOLS = {"get_student_profile", "get_learning_history", "get_practice_exercise", "check_practice_answer"}
 EMOTION_CUES = {
-    "불안": re.compile(r"틀릴까\s*봐|못할까\s*봐|걱정(?:이\s*)?(?:돼|되네)|불안(?:해|하네)|겁이\s*나|긴장돼"),
+    "불안": re.compile(r"틀릴까\s*봐|못할까\s*봐|걱정(?:이)?\s*(?:돼|되네)|불안(?:해|하네)|겁이\s*나|긴장돼"),
     "좌절": re.compile(r"몇\s*번(?:이나|을)?\s*해도\s*안\s*돼|계속\s*틀려|답답해|속상해|포기하고\s*싶|짜증(?:이\s*)?\s*나"),
     "지루함": re.compile(r"지루해|재미\s*없어|재미가\s*없어|너무\s*뻔해|또\s*똑같아|시시해|따분해"),
 }
-NEGATED_EMOTION = re.compile(
-    r"(?:걱정|불안|답답|속상|지루|따분|시시)(?:하|되)?(?:지|진)\s*않"
-    r"|(?:걱정|불안|짜증)(?:이|은|는)?\s*(?:안\s*(?:돼|나)|없어)"
-)
+NEGATED_EMOTION = re.compile(r"(?:걱정|불안|답답|속상|지루|따분|시시)(?:하|되)?(?:지는|지|진)\s*않"
+                             r"|(?:걱정|불안|짜증)(?:이|은|는)?\s*(?:안\s*(?:돼|나)|없어)")
+NEGATED_WORRY = re.compile(r"(?:걱정|불안)(?:하|되)?(?:지는|지|진)\s*않"
+                            r"|(?:걱정|불안)(?:이|은|는)?\s*(?:안\s*돼|없어)"
+                            r"|안\s*(?:걱정(?:이)?\s*돼|불안해)")
+ANTICIPATION = re.compile(r"(?:틀릴까|못할까)\s*봐$")
+CLAUSE = re.compile(r"[^.!?。！？;\n]+")
+SUBJECT = re.compile(r"(?<!\w)(?:(?P<self>나는|난|내가|나도|저는|제가|저도)|친구[가는]|동생[이은]|선생님[이은]|엄마[가는]|아빠[가는])(?=\s|$)")
 NEGATION_PREFIX = re.compile(r"(?:^|[^\w])(?:안|별로)\s*$")
 REPORTED_SUFFIX = re.compile(r"\s*(?:(?:[’'”\"]\s*)?(?:라는\s*말|라고|라며)|(?:는\s*건|는\s*편은|진)\s*아니)")
+REPORTED_QUOTE = re.compile(r"['\"‘“「][^'\"’”」\n]+['\"’”」]\s*(?:라고|라며|[이]?라는)")
 AMBIGUOUS_EMOTION = ("감정이뭔지", "기분이어떤지모르", "괜찮은것같기도", "괜찮은지모르")
 EXPLANATION_PREFERENCES = {"example": "생활 속 예", "hint": "한 단계 힌트"}
-HANDOFF_CUES = tuple(map(normalize, ("미분", "적분", "이차방정식", "삼각함수", "선생님께 연결", "선생님에게 물어보고", "선생님 도와주세요", "어른과 이야기하고 싶")))
+HANDOFF_CUES = re.compile(r"(?:미분|적분|이차방정식|삼각함수|"
+                           r"(?:선생님|보호자|어른)(?:한테|께|에게|랑|하고|과|와)(?:직접)?"
+                           r"(?:연결(?:해|시켜|을부탁|(?=[.!?。！？]|$))|넘겨(?:줘|주)|바꿔(?:줘|주)|물어보고싶|이야기하고싶|말하고싶|대화하고싶))"
+                           r"(?![은는을를]?(?:말고|아니고|빼고|하지말|하지않|주지마|지는않|진않|지않))")
 LEVEL_LABELS = {"basic": "기본", "advanced": "도전"}
 CLARIFICATIONS = {
     "not_found": "이 실습에서 확인할 수 있는 가상 학생 번호를 입력해 줘.",
@@ -91,21 +99,37 @@ def event(node: str, action: str, status: str, start: float, *, tool: str = "", 
             "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds")}
 
 
+def learner_statement(subjects: tuple[re.Match, ...], position: int) -> bool:
+    return next((bool(subject["self"]) for subject in reversed(subjects) if subject.end() <= position), True)
+
+
 def analyze(state: State) -> dict:
     start = perf_counter()
     message = state["message"]
-    text = normalize(message)
+    readable = REPORTED_QUOTE.sub(lambda match: " " * len(match[0]), message)
+    text = normalize(readable)
     found = {}
-    negated = bool(NEGATED_EMOTION.search(message))
-    for emotion, pattern in EMOTION_CUES.items():
-        for match in pattern.finditer(message):
-            if REPORTED_SUFFIX.match(message, match.end()):
+    negated = False
+    for clause in CLAUSE.finditer(readable):
+        left, right = clause.span()
+        subjects = tuple(SUBJECT.finditer(readable, left, right))
+        negated = negated or any(learner_statement(subjects, match.start())
+                                for match in NEGATED_EMOTION.finditer(readable, left, right))
+        for emotion, pattern in EMOTION_CUES.items():
+            if emotion in found:
                 continue
-            if NEGATION_PREFIX.search(message, max(0, match.start() - 6), match.start()):
-                negated = True
-                continue
-            found[emotion] = match.group()
-            break
+            for match in pattern.finditer(readable, left, right):
+                if not learner_statement(subjects, match.start()) or REPORTED_SUFFIX.match(readable, match.end(), right):
+                    continue
+                denied = NEGATION_PREFIX.search(readable, max(left, match.start() - 6), match.start())
+                if ANTICIPATION.fullmatch(match[0]):
+                    denied = denied or any(learner_statement(subjects, worry.start())
+                                           for worry in NEGATED_WORRY.finditer(readable, match.end(), right))
+                if denied:
+                    negated = True
+                else:
+                    found[emotion] = message[match.start():match.end()]
+                    break
     if len(found) > 1:
         basis = "mixed"
     elif any(phrase in text for phrase in AMBIGUOUS_EMOTION):
@@ -118,7 +142,8 @@ def analyze(state: State) -> dict:
     emotion = next(iter(found)) if basis == "explicit" else "중립"
     evidence = ", ".join(found.values())
     style = config.UNCERTAIN_STYLE if uncertain else config.STYLE_RULES[emotion]
-    reason = next((cue for cue in HANDOFF_CUES if re.search(re.escape(cue) + r"(?![은는을를]?(?:말고|아니고|빼고|하지말))", text)), "")
+    handoff_match = HANDOFF_CUES.search(text)
+    reason = handoff_match.group() if handoff_match else outside_topic(text)
     return {"emotion": emotion, "emotion_evidence": evidence, "emotion_basis": basis, "uncertain": uncertain, "style": style,
             "handoff_reason": reason, "events": [event("analyze", "analyze", "ok", start,
                                                      detail=f"{emotion} / 표현 근거: {basis}")]}
@@ -179,13 +204,18 @@ def specific_conclusion(pairs: tuple[tuple[int, int], ...], topic: str, message:
         return f"{n}/{d}는 {d}/{d}가 {whole}묶음이고 {remainder}/{d}가 남아. 그래서 {whole}과 {remainder}/{d}야."
     if topic == "equivalent":
         if len(pairs) == 1:
-            target = target_denominator(message)
-            if target is not None:
+            targets = target_denominators(message)
+            answers = []
+            for target in targets:
                 numerator, remainder = divmod(n * target, d)
                 if remainder:
-                    return f"{n}/{d}와 크기가 같고 아래 숫자가 {target}인 분수는 만들 수 없어."
-                return f"{n}/{d}와 크기가 같고 아래 숫자가 {target}인 분수는 {numerator}/{target}야."
-            return f"{n}/{d}의 위와 아래에 각각 2를 곱하면 같은 크기의 {n * 2}/{d * 2}가 돼."
+                    answers.append(f"{n}/{d}와 크기가 같고 아래 숫자가 {target}인 분수는 만들 수 없어.")
+                else:
+                    answers.append(f"{n}/{d}와 크기가 같고 아래 숫자가 {target}인 분수는 {numerator}/{target}야.")
+            if answers:
+                return " ".join(answers)
+            factor = equivalent_factor(normalize(message)) or 2
+            return f"{n}/{d}의 위와 아래에 각각 {factor}를 곱하면 같은 크기의 {n * factor}/{d * factor}가 돼."
         m, e = pairs[1]
         if Fraction(n, d) == Fraction(m, e):
             return f"{n}/{d}와 {m}/{e}는 전체에서 차지하는 크기가 같아."

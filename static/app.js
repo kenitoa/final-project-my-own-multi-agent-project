@@ -4,6 +4,8 @@ const $ = (id) => document.getElementById(id);
 const question = $("question");
 const student = $("student-id");
 const settings = $("demo-panel");
+const profileSelect = $("demo-student");
+const applyProfile = $("apply-demo-student");
 const askButton = $("submit-question");
 const reviewButtons = [$("review-approve"), $("review-reject")];
 const demoButtons = [$("demo-basic"), $("demo-advanced")];
@@ -72,7 +74,8 @@ function node(tag, value, className) {
 function renderDemoState() {
   const selected = student.value.trim().toUpperCase() || demoState?.student_id || "S001";
   const history = selected === demoState?.student_id ? demoState.history : null;
-  $("current-student").textContent = selected;
+  const profile = demoState?.students.find((item) => item.student_id === selected);
+  $("current-student").textContent = profile ? selected + " · " + profile.grade + "학년" : selected;
   $("current-score").textContent = history ? history.recent_correct + " / " + history.recent_total : "—";
   $("current-revision").textContent = history?.revision ?? "—";
   const attempts = $("current-attempts");
@@ -172,6 +175,7 @@ function renderCompareSide(id, title, run) {
   $(id).replaceChildren(
     node("h3", title + " · 질문 " + run.number),
     node("p", run.message, "compare-ask"),
+    node("p", run.studentId + " · " + run.grade + "학년"),
     node("p", "마음 표현 " + run.emotion),
     node("p", "문서 " + run.section + "절 · 판본 " + run.version),
     node("p", "기록 " + run.revision + " · 정답 " + run.score),
@@ -191,6 +195,7 @@ function compareWithPrevious(result, submission) {
   const {revision, recent_correct, recent_total} = result.history;
   const current = {
     ...submission, topic: result.topic, emotion: emotionName(result),
+    grade: result.profile.grade, progress: result.profile.progress,
     section, version, document_id, source_sha256, revision,
     score: recent_correct + "/" + recent_total, exercise: result.exercise.exercise_id,
     level: levelName(result.exercise.level),
@@ -199,7 +204,10 @@ function compareWithPrevious(result, submission) {
   };
   const before = lastComparable;
   lastComparable = current;
-  if (!before || before.topic !== current.topic || before.studentId !== current.studentId) return;
+  if (!before || before.topic !== current.topic) return;
+  const sameStudent = before.studentId === current.studentId;
+  if (!sameStudent && (before.grade !== current.grade || before.progress !== current.progress ||
+      before.message !== current.message || before.preference !== current.preference)) return;
   renderCompareSide("compare-before", "이전", before);
   renderCompareSide("compare-current", "현재", current);
   const sameSource = before.document_id === document_id && before.section === section &&
@@ -208,7 +216,7 @@ function compareWithPrevious(result, submission) {
   const text = [
     sameSource ? "문서 근거 같음" : "문서 근거 바뀜",
     sameFinding ? "수학 설명 같음" : "수학 설명 바뀜",
-    before.revision === revision ? "학습 기록 같음" : "학습 기록 바뀜",
+    sameStudent ? (before.revision === revision ? "학습 기록 같음" : "학습 기록 바뀜") : "같은 학년·진도에서 학생 변경",
     before.exercise === current.exercise ? "확인 문제 같음" : "확인 문제 바뀜",
   ];
   $("compare-summary").textContent = text.join(" · ");
@@ -347,6 +355,8 @@ $("exercise-form").addEventListener("submit", async (event) => {
 async function changeDemo(level) {
   if (demoButtons.some((button) => button.disabled)) return;
   for (const button of demoButtons) button.disabled = true;
+  profileSelect.disabled = true;
+  applyProfile.disabled = true;
   try {
     demoState = await api("demo", {level});
     renderDemoState();
@@ -355,7 +365,43 @@ async function changeDemo(level) {
   } catch (error) {
     setStatus("demo-status", error.message, "error");
   } finally {
-    for (const button of demoButtons) button.disabled = false;
+    profileSelect.disabled = false;
+    updateProfileControls();
+  }
+}
+
+function updateProfileControls() {
+  const active = demoState?.student_id;
+  applyProfile.disabled = !active || profileSelect.value === active;
+  for (const button of demoButtons) button.disabled = active !== "S001";
+}
+
+function resetProfileActions() {
+  if (!currentResult) return;
+  $("review-panel").hidden = true;
+  $("preference-actions").hidden = true;
+  $("exercise-panel").classList.add("locked");
+  $("response-status").textContent = "이전 학생 결과";
+  $("response-status").className = "pill pending";
+}
+
+async function chooseProfile() {
+  if (applyProfile.disabled) return;
+  profileSelect.disabled = true;
+  applyProfile.disabled = true;
+  for (const button of demoButtons) button.disabled = true;
+  setStatus("demo-status", "선택한 학생의 학습 기록 연결을 여는 중이에요.");
+  try {
+    demoState = await api("student", {student_id: profileSelect.value});
+    student.value = demoState.student_id;
+    resetProfileActions();
+    renderDemoState();
+    setStatus("demo-status", demoState.student_id + "에 연결했어요. 같은 질문을 다시 보낼 수 있어요.", "success");
+  } catch (error) {
+    setStatus("demo-status", error.message, "error");
+  } finally {
+    profileSelect.disabled = false;
+    updateProfileControls();
   }
 }
 
@@ -369,11 +415,21 @@ $("review-approve").addEventListener("click", () => review("approve"));
 $("review-reject").addEventListener("click", () => review("reject"));
 $("demo-basic").addEventListener("click", () => changeDemo("basic"));
 $("demo-advanced").addEventListener("click", () => changeDemo("advanced"));
+profileSelect.addEventListener("change", updateProfileControls);
+applyProfile.addEventListener("click", chooseProfile);
 $("prefer-example").addEventListener("click", () => requestPreferredExplanation("example"));
 $("prefer-hint").addEventListener("click", () => requestPreferredExplanation("hint"));
 
 api("demo").then((data) => {
   demoState = data;
+  profileSelect.replaceChildren(...data.students.map((item) => {
+    const option = node("option", item.student_id + " · " + item.grade + "학년");
+    option.value = item.student_id;
+    return option;
+  }));
+  profileSelect.value = data.student_id;
+  student.value = data.student_id;
+  updateProfileControls();
   renderDemoState();
   renderChoices(data.questions);
 }).catch((error) => setStatus("request-status", error.message, "error"));

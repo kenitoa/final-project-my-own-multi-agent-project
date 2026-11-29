@@ -56,6 +56,43 @@ class DocumentTests(unittest.TestCase):
                 self.assertEqual(result.error, error)
                 self.assertFalse(result.sources)
 
+    def test_affirmative_intent_and_arithmetic_forms(self):
+        unsupported = (
+            "분모가 같은 1/4와 2/4를 더하면 얼마야?",
+            "분모가 같은 분수는 어떻게 더해?",
+            "분모가 같은 두 분수 1/4와 2/4의 합을 비교해 줘.",
+            "분모가 같은 분수끼리 빼면 뭐가 돼?",
+            "분모가 같은 분수는 어떻게 곱해?",
+            "분모가 같은 분수는 어떻게 나눠?",
+            "분모가 같은 분수끼리 크기를 비교하고, 1/4과 2/4는 더해 줘.",
+            "0과 1 사이에 어떤 소수가 있어?",
+            "수직선에 0.5를 어디에 표시해?",
+            "0과 1 사이에는 자연수가 몇 개 있어?",
+            "0과 1 사이의 다른 이야기를 알려 줘.",
+            "분모가 같은 분수를 비교하는 법 말고 피자를 만들어 줘.",
+        )
+        for query in unsupported:
+            with self.subTest(query=query):
+                result = retrieve(query, 4)
+                self.assertEqual(result.error, "no_evidence")
+                self.assertFalse(result.sources)
+        valid = (
+            ("분수가 뭐야?", "meaning"),
+            ("분모가 같은 두 분수 1/4와 1/4는 크기가 같아?", "same_denominator"),
+            ("3/7 < 5/7 맞아?", "same_denominator"),
+            ("위 숫자가 똑같은데 어떤 게 더 커?", "same_numerator"),
+            ("0과 1 사이를 4칸으로 나누면 3/4를 어디에 표시해?", "number_line"),
+            ("분자와 분모에 같은 수를 곱하면 왜 크기가 같은 분수가 될까?", "equivalent"),
+            ("2/3의 위와 아래에 각각 3을 곱하면 같은 크기의 분수가 뭐야?", "equivalent"),
+            ("소수 말고 분모가 같은 분수를 비교해 줘.", "same_denominator"),
+            ("분모가 같은 분수의 크기를 비교해 줘. 소수 계산 말고.", "same_denominator"),
+        )
+        for query, topic in valid:
+            with self.subTest(query=query):
+                result = retrieve(query, 4)
+                self.assertEqual((result.topic, result.error), (topic, ""))
+                self.assertEqual(result.sources[0]["topic"], topic)
+
     def test_reindexes_when_document_changes(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "guide.md"
@@ -149,6 +186,12 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
             negated = await tutor.start(query + " 걱정되지 않아. 안 지루해.")
             self.assertEqual((negated["emotion"], negated["emotion_basis"], negated["emotion_evidence"]), ("중립", "negated", ""))
+            denied_worry = await tutor.start(query + " 틀릴까 봐 걱정되지 않아.")
+            self.assertEqual((denied_worry["emotion"], denied_worry["emotion_basis"], denied_worry["opening"]), ("중립", "negated", ""))
+            denied_prefix = await tutor.start(query + " 틀릴까 봐 안 걱정돼.")
+            self.assertEqual((denied_prefix["emotion"], denied_prefix["emotion_basis"]), ("중립", "negated"))
+            contrast = await tutor.start(query + " 틀릴까 봐 걱정되지는 않아. 그래도 지금은 걱정 돼.")
+            self.assertEqual((contrast["emotion"], contrast["emotion_basis"], contrast["emotion_evidence"]), ("불안", "explicit", "걱정 돼"))
             mixed = await tutor.start(query + " 답답해. 틀릴까 봐 걱정돼.")
             self.assertEqual(mixed["emotion_basis"], "mixed")
             self.assertTrue(mixed["uncertain"])
@@ -161,6 +204,10 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
             reported = await tutor.start(query + " 친구가 ‘지루해’라고 말했어.")
             self.assertEqual(reported["emotion_basis"], "none")
+            quoted = await tutor.start(query + " 친구가 “지루해!”라고 한 뒤, 나는 답답해.")
+            self.assertEqual((quoted["emotion"], quoted["emotion_evidence"]), ("좌절", "답답해"))
+            other_person = await tutor.start(query + " 친구가 지루해. 나는 걱정돼.")
+            self.assertEqual((other_person["emotion"], other_person["emotion_evidence"]), ("불안", "걱정돼"))
             forward = await tutor.start("1/8, 3/8, 5/8을 큰 순서로 써 줘.")
             self.assertIn("5/8 > 3/8 > 1/8", forward["facts"]["conclusion"])
             line = await tutor.start("수직선에 4분의 7을 어디에 표시해? 답답해.")
@@ -171,10 +218,60 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("8/12", target["facts"]["conclusion"])
             impossible = await tutor.start("2/3를 분모가 8인 크기가 같은 분수로 바꿔.")
             self.assertIn("만들 수 없어", impossible["facts"]["conclusion"])
+            for request in ("분모가 6인 것과 분모가 12인 것", "분모가 6인 것과 12인 것", "분모가 6 또는 12인 것"):
+                both_targets = await tutor.start(f"2/3와 크기가 같은 분수 중 {request}을 알려 줘.")
+                self.assertIn("4/6", both_targets["facts"]["conclusion"])
+                self.assertIn("8/12", both_targets["facts"]["conclusion"])
+            ending_targets = await tutor.start("2/3와 크기가 같은 분수를 만들어 줘. 분모는 6과 12.")
+            self.assertIn("4/6", ending_targets["facts"]["conclusion"])
+            self.assertIn("8/12", ending_targets["facts"]["conclusion"])
+            scaled = await tutor.start("2/3의 위와 아래에 각각 3을 곱하면 같은 크기의 분수가 뭐야?")
+            self.assertIn("6/9", scaled["facts"]["conclusion"])
             distinct = await tutor.start("1/2와 3/4는 같은 크기야? 지루해.")
             self.assertIn("크기가 달라", distinct["facts"]["conclusion"])
             route = await tutor.start("미분 말고 분모가 같은 분수를 비교해 줘.")
             self.assertEqual(route["status"], "awaiting_approval")
+
+    async def test_sensitive_boundaries_route_without_approval(self):
+        async with TutorRuntime(self.db) as tutor:
+            for question in ("분모가 같은 1/4와 2/4를 더하면 얼마야?", "분모가 같은 분수는 어떻게 곱해?",
+                             "분모가 같은 분수끼리 빼면 뭐가 돼?", "분모가 같은 분수는 어떻게 나눠?"):
+                with self.subTest(question=question):
+                    result = await tutor.start(question)
+                    self.assertEqual((result["status"], result["error_code"]), ("needs_clarification", "no_evidence"))
+                    self.assertFalse(result["sources"])
+                    self.assertIsNone(result["facts"])
+                    self.assertIsNone(result["exercise"])
+                    self.assertNotIn("write", [row["node"] for row in result["events"]])
+            for question in ("0과 1 사이에 어떤 소수가 있어?", "자연수끼리 더하는 방법을 알려줘.",
+                             "수직선에 0.5를 어디에 표시해?", "4분의 3은 수직선 어디야? 오늘 날씨도 알려 줘.",
+                             config.CASES["neutral"] + " 선생님한테 연결해 줘."):
+                with self.subTest(question=question):
+                    result = await tutor.start(question)
+                    self.assertEqual(result["status"], "handoff")
+                    self.assertEqual(result["events"][-1]["status"], "guidance_only")
+                    self.assertIsNone(result["facts"])
+            for suffix in (" 선생님한테 연결해 주지 마.", " 선생님이 알려 준 걸 다시 확인해 보고 싶어.",
+                           " 선생님한테 연결된 화면은 이미 봤어."):
+                result = await tutor.start(config.CASES["neutral"] + suffix)
+                self.assertEqual(result["status"], "awaiting_approval")
+
+    async def test_same_grade_students_have_independent_adaptation(self):
+        async with TutorRuntime(self.db) as tutor:
+            set_demo_history(self.db, "advanced")
+            advanced = await tutor.start(config.CASES["anxious"], "S001")
+            foreign = await tutor.start(config.CASES["anxious"], "S003")
+            self.assertEqual((foreign["status"], foreign["error_code"]), ("needs_clarification", "not_found"))
+        async with TutorRuntime(self.db, session_student_id="S003") as tutor:
+            basic = await tutor.start(config.CASES["anxious"], "S003")
+            foreign = await tutor.start(config.CASES["anxious"], "S001")
+            self.assertEqual((foreign["status"], foreign["error_code"]), ("needs_clarification", "not_found"))
+        self.assertEqual([result["profile"]["grade"] for result in (advanced, basic)], [4, 4])
+        self.assertEqual(advanced["profile"]["progress"], basic["profile"]["progress"])
+        self.assertEqual(advanced["facts"], basic["facts"])
+        self.assertEqual(advanced["sources"], basic["sources"])
+        self.assertEqual([result["exercise"]["exercise_id"] for result in (advanced, basic)], ["D02", "D01"])
+        self.assertEqual([get_demo_history(self.db, student)["recent_correct"] for student in ("S001", "S003")], [4, 1])
 
     async def test_system_data_change_approval_and_practice(self):
         async with TutorRuntime(self.db) as tutor:

@@ -19,6 +19,7 @@ CHALLENGE_PERCENT = 75
 PROFILES = (
     (DEFAULT_STUDENT_ID, 4, "분수의 크기 비교", DEMO_ATTEMPTS["basic"]),
     ("S002", 3, "분자와 분모", (True, False, True, True)),
+    ("S003", 4, "분수의 크기 비교", (True, False, False, False)),
 )
 EXERCISES = (
     ("M01", "meaning", "basic", 3, "피자 8조각 중 3조각을 분수로 쓰면?", "3/8"),
@@ -100,9 +101,11 @@ def format_history(row, attempts=None, revision=None) -> dict:
     }
 
 
-def get_demo_history(db_path: Path = DEFAULT_DB_PATH) -> dict:
+def get_demo_history(db_path: Path = DEFAULT_DB_PATH, student_id: str = DEFAULT_STUDENT_ID) -> dict:
     with closing(open_existing(Path(db_path))) as connection:
-        row = connection.execute("SELECT attempts, revision FROM students WHERE student_id = ?", (DEFAULT_STUDENT_ID,)).fetchone()
+        row = connection.execute("SELECT attempts, revision FROM students WHERE student_id = ?", (student_id,)).fetchone()
+        if row is None:
+            raise ValueError("해당 가상 학생의 학습 이력을 찾을 수 없습니다.")
         return format_history(row)
 
 

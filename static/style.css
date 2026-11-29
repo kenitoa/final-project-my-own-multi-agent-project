@@ -18,7 +18,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; }
-button, input, textarea { font: inherit; }
+button, input, textarea, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .62; }
 button, a, input, textarea, summary { -webkit-tap-highlight-color: transparent; }
@@ -61,7 +61,7 @@ h3 { font-size: 1rem; letter-spacing: -.02em; }
 .primary { background: var(--green); color: white; border-color: var(--green); padding-inline: 17px; }
 .primary:hover { background: var(--green-strong); border-color: var(--green-strong); }
 label { display: block; margin-bottom: 7px; font-weight: 700; font-size: .96rem; }
-textarea, input { display: block; width: 100%; min-width: 0; border: 1px solid #c6c9bd; background: #fffefa; border-radius: 11px; padding: 10px 12px; color: var(--ink); line-height: 1.5; }
+textarea, input, select { display: block; width: 100%; min-width: 0; border: 1px solid #c6c9bd; background: #fffefa; border-radius: 11px; padding: 10px 12px; color: var(--ink); line-height: 1.5; }
 textarea { resize: vertical; min-height: 76px; }
 textarea::placeholder, input::placeholder { color: #657269; }
 .form-footer, .review-actions, .demo-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
@@ -117,6 +117,8 @@ dialog { border: 1px solid var(--line); color: var(--ink); border-radius: 22px; 
 dialog::backdrop { background: #1a29209c; }
 dialog > label { margin-top: 18px; }
 dialog .status { margin: 9px 0 0; }
+.profile-actions { display: flex; align-items: stretch; gap: 8px; }
+.profile-actions button { flex: none; }
 
 @media (max-width: 850px) {
   .shell { width: calc(100% - 40px); }

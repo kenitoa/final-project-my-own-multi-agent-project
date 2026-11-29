@@ -17,15 +17,33 @@ FRACTION = re.compile(r"(?<![\d/.])(?:(?P<n>[−+\-]?\s*[0-9]+)\s*/\s*(?P<d>[−
 FRACTION_LIKE = re.compile(r"[0-9]\s*/|/\s*[0-9]|[0-9]\s*분의")
 ARITHMETIC = re.compile(r"[0-9]\s*(?:[+\-−×÷*]|[xX])\s*[0-9]")
 MIXED_NUMBER = re.compile(r"(?<![0-9/.])[0-9]+(?:\s+|\s*과\s*)[0-9]+\s*(?:/|분의)\s*[0-9]+")
-TARGET_DENOMINATOR = re.compile(r"(?:분모|아래숫자)(?:가|를)?([0-9]+)(?:인|으로|로)")
+TARGET_DENOMINATOR = re.compile(r"(?:분모|아래숫자)(?:가|를|는)?"
+                                r"(?P<values>[+−\-]?[0-9]+(?:(?:,|·|과|와|이랑|랑|이나|나|및|또는|그리고)[+−\-]?[0-9]+)*)"
+                                r"(?:인|으로|로|이어야|여야|(?=[.!?。！？]|$))"
+                                r"(?P<more>(?:것?(?:과|와|,|및|또는|이랑|랑)[+−\-]?[0-9]+인)*)")
+UNSUPPORTED_DOMAIN = re.compile(r"(?:소수|일기예보|(?:오늘)?날씨|자연수(?:만|끼리|의(?:덧셈|뺄셈|곱셈|나눗셈|계산|약수|개수)|란|는(?:뭐|무슨|무엇)|가(?:있|몇|어)))"
+                                r"(?!(?:점|(?:의)?(?:계산|문제|공부|이야기))?[은는이가을를]?(?:말고|아니고|아닌|빼고))")
+DECIMAL_LITERAL = re.compile(r"(?<![0-9./])[0-9]+(?:\.|점)[0-9]+(?![0-9./]|절|쪽|장|항)")
+OPERATION_INTENT = re.compile(r"(?:(?P<multiply>곱하(?:면|는|기|고|니|는지)|곱해(?:서|주|줘|봐|도)?|곱한|곱셈)|"
+                              r"(?P<divide>나누(?:면|는|기|고|니|는지)|나눠(?:서|주|줘|봐|도)?|나눈|나눴|나눗셈)|"
+                              r"덧셈|뺄셈|더하(?:면|는|기|고|니|는지)|더해(?:서|주|줘|봐|도)?|더한|합(?:하면|하는|해|을|은|이|계)|"
+                              r"빼(?:면|는|기|다|고|서|줘|주|봐)|뺀|통분|약분|백분율|제곱)"
+                              r"(?![은는이가을를]?(?:말고|아니고|빼고))")
+REVERSE_CONVERSION = re.compile(r"가분수로(?!말고|아니고|빼고)")
+SAME_SCALE = re.compile(r"(?:분자(?:와|랑|하고|·|,)분모|위(?:와|랑|하고)?아래|분모(?:와|랑|하고|·|,)분자)"
+                        r"(?:양쪽|모두)?(?:에|에는|를)?(?:각각|의?같은수|똑같은수|같은자연수)(?:(?P<factor>[0-9]+)(?:을|를)?)?"
+                        r"(?:에|로|을|를)?$")
+PARTITION = re.compile(r"(?:똑같이|같은크기로|[0-9]+(?:조각|칸|등분)(?:으로)?|분모만큼)(?:똑같이)?$")
 MAX_GUIDE_BYTES = 128 * 1024
 MAX_OPERAND = 999
-UNSUPPORTED_OPERATIONS = ("통분", "약분", "덧셈", "뺄셈", "곱셈", "나눗셈", "더하는법", "빼는법",
-                          "백분율", "가분수로", "소수로바꾸")
 EQUIVALENCE_CUES = ("같은크기", "크기가같", "크기가똑같", "크기가왜같", "크기는같", "크기가같은지",
                     "같은값", "값이같", "똑같은값", "크기가같니", "둘이같", "둘이똑같")
 COMPARISON_CUES = ("비교", "더커", "더큰", "더작", "더적", "어느쪽", "어떤게커", "어떤게작",
-                   "뭐가커", "뭐가작", "큰순서", "작은순서", "큰분수", "작은분수", "크기순", "큰것부터", "작은것부터")
+                   "뭐가커", "뭐가작", "큰순서", "작은순서", "큰분수", "작은분수", "크기순", "큰것부터", "작은것부터",
+                   "더크", "큰지", "작은지", "제일큰", "제일작", "크기는어때", "크기가어떻", "대소", "등호", "부등호", "<", ">", "≤", "≥")
+COMPARISON_TOPICS = ("same_denominator", "same_numerator")
+COMPARISON_INTENT = re.compile("(?:" + "|".join(map(re.escape, COMPARISON_CUES + EQUIVALENCE_CUES)) + ")"
+                               r"(?!(?:하는법|하기)?[은는이가을를]?(?:말고|아니고|빼고|하지말|하지않))")
 
 
 def normalize(text: str) -> str:
@@ -166,21 +184,65 @@ def find_fraction_pairs(query: str) -> tuple[tuple[int, int], ...]:
     )
 
 
-def target_denominator(query: str) -> int | None:
-    match = TARGET_DENOMINATOR.search(normalize(query))
-    return int(match[1]) if match else None
+def target_denominators(query: str) -> tuple[int, ...]:
+    targets = {}
+    for match in TARGET_DENOMINATOR.finditer(normalize(query)):
+        for value in re.findall(r"[+−\-]?[0-9]+", match["values"] + match["more"]):
+            targets[int(value.replace("−", "-"))] = None
+    return tuple(targets)
+
+
+def outside_topic(text: str) -> str:
+    match = UNSUPPORTED_DOMAIN.search(text)
+    if match:
+        return match.group()
+    return "십진소수" if DECIMAL_LITERAL.search(text) else ""
+
+
+def affirmative_topic(topic: str, normalized: str, pairs: tuple[tuple[int, int], ...]) -> bool:
+    if topic in COMPARISON_TOPICS:
+        return bool(COMPARISON_INTENT.search(normalized))
+    if topic == "number_line":
+        return bool(pairs) or any(cue in normalized for cue in ("수직선", "눈금", "몇칸", "점으로표시", "점찍"))
+    if topic == "meaning" and "분수가뭐" in normalized:
+        return normalized.startswith(("분수가뭐", "도대체분수가뭐", "있잖아분수가뭐")) or any(
+            cue in normalized for cue in ("뜻", "분자는뭐", "분모는뭐", "피자조각을분수로", "위숫자와아래숫자")
+        )
+    return True
+
+
+def unsupported_operation(text: str, topic: str | None) -> bool:
+    if ARITHMETIC.search(text):
+        return True
+    for match in OPERATION_INTENT.finditer(text):
+        start = match.start()
+        if match["multiply"] and topic == "equivalent" and SAME_SCALE.search(text, max(0, start - 35), start):
+            continue
+        if match["divide"] and topic in ("meaning", "number_line") and PARTITION.search(text, max(0, start - 20), start):
+            continue
+        return True
+    return False
+
+
+def equivalent_factor(normalized: str) -> int | None:
+    for match in OPERATION_INTENT.finditer(normalized):
+        if match["multiply"]:
+            scale = SAME_SCALE.search(normalized, max(0, match.start() - 35), match.start())
+            if scale and scale["factor"] is not None:
+                return int(scale["factor"])
+    return None
 
 
 def comparison_topic(pairs: tuple[tuple[int, int], ...], normalized: str) -> str | None:
-    if len(pairs) in (1, 2) and any(token in normalized for token in EQUIVALENCE_CUES):
+    equal_question = any(token in normalized for token in EQUIVALENCE_CUES)
+    if len(pairs) >= 2 and COMPARISON_INTENT.search(normalized):
+        first_n, first_d = pairs[0]
+        if all(denominator == first_d for _, denominator in pairs):
+            return "same_denominator"
+        if all(numerator == first_n for numerator, _ in pairs):
+            return "same_numerator"
+    if len(pairs) in (1, 2) and equal_question:
         return "equivalent"
-    if len(pairs) < 2 or not any(token in normalized for token in COMPARISON_CUES):
-        return None
-    first_n, first_d = pairs[0]
-    if all(denominator == first_d for _, denominator in pairs):
-        return "same_denominator"
-    if all(numerator == first_n for numerator, _ in pairs):
-        return "same_numerator"
     return None
 
 
@@ -196,7 +258,7 @@ def retrieve(query: str, grade: int, path: Path = config.DOC_FILE) -> Retrieval:
     """별칭으로 의도를 구분하고, 확인된 학년·단원에서 근거를 제한해 반환한다."""
     articles, source_hash = build_store(path, file_revision(path))
     normalized = normalize(query)
-    if any(operation in normalized for operation in UNSUPPORTED_OPERATIONS) or ARITHMETIC.search(normalized):
+    if outside_topic(normalized) or REVERSE_CONVERSION.search(normalized):
         return Retrieval(error="no_evidence")
     normalized_numbers = unicodedata.normalize("NFKC", query).replace("⁄", "/")
     if MIXED_NUMBER.search(normalized_numbers):
@@ -206,30 +268,38 @@ def retrieve(query: str, grade: int, path: Path = config.DOC_FILE) -> Retrieval:
         return Retrieval(error="invalid_fraction")
     if any(not 0 <= n <= MAX_OPERAND or not 0 < d <= MAX_OPERAND for n, d in pairs):
         return Retrieval(error="outside_fraction_scope")
-    matched_topics = {
-        article.topic for article in articles if any(alias in normalized for alias in article.aliases)
-    }
+    matched_topics = {article.topic for article in articles if any(alias in normalized for alias in article.aliases)
+                      and affirmative_topic(article.topic, normalized, pairs)}
     if len(matched_topics) > 1:
         return Retrieval(error="ambiguous_topic")
     topic = next(iter(matched_topics), None) or comparison_topic(pairs, normalized)
-    if not topic:
+    if not topic or unsupported_operation(normalized, topic):
         return Retrieval(error="no_evidence")
 
     if pairs:
         if topic in ("meaning", "number_line", "improper_mixed") and len(pairs) != 1:
             return Retrieval(topic, error="fraction_mismatch")
-        if topic in ("same_denominator", "same_numerator"):
+        if topic in COMPARISON_TOPICS:
             index = 1 if topic == "same_denominator" else 0
             if not 2 <= len(pairs) <= 6 or len({pair[index] for pair in pairs}) != 1:
                 return Retrieval(topic, error="fraction_mismatch")
         if topic == "equivalent" and len(pairs) > 2:
             return Retrieval(topic, error="fraction_mismatch")
         if topic == "equivalent" and len(pairs) == 1:
-            target = target_denominator(query)
-            if target == 0:
+            targets = target_denominators(query)
+            if 0 in targets:
                 return Retrieval(topic, error="invalid_fraction")
-            if target is not None and target > MAX_OPERAND:
+            if any(not 0 < target <= MAX_OPERAND for target in targets):
                 return Retrieval(topic, error="outside_fraction_scope")
+            if len(targets) > 4:
+                return Retrieval(topic, error="fraction_mismatch")
+            factor = equivalent_factor(normalized)
+            if factor == 0:
+                return Retrieval(topic, error="invalid_fraction")
+            if factor is not None and factor > MAX_OPERAND:
+                return Retrieval(topic, error="outside_fraction_scope")
+            if factor is not None and any(target != pairs[0][1] * factor for target in targets):
+                return Retrieval(topic, error="fraction_mismatch")
     documents = tuple(article.evidence(source_hash) for article in articles if article.topic == topic and grade in article.grades)
     return Retrieval(topic, pairs, documents[:config.TOP_K], "" if documents else "grade_filtered")
 
