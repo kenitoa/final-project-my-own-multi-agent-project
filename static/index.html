@@ -52,13 +52,28 @@
               <h2 id="response-title">분수 선생님의 힌트</h2>
               <span class="pill" id="response-status"></span>
             </div>
+            <div class="request-receipt">
+              <div><span>실행한 질문</span><span id="executed-run" class="request-number"></span></div>
+              <p id="executed-question"></p>
+            </div>
             <p class="answer" id="response-text"></p>
+            <div class="math-finding" id="math-finding" hidden>
+              <h3>분수의 핵심</h3>
+              <p id="math-rule"></p>
+              <p id="math-conclusion" hidden></p>
+            </div>
+            <p class="support" id="response-support" hidden></p>
+            <div class="preference-actions" id="preference-actions" hidden>
+              <button class="quiet" id="prefer-example" type="button">생활 예로 보기</button>
+              <button class="quiet" id="prefer-hint" type="button">한 단계 힌트 보기</button>
+            </div>
             <div class="review" id="review-panel" hidden>
               <p>검토를 마치면 확인 문제를 풀 수 있어요. 교사 검토 시뮬레이션입니다.</p>
               <div class="review-actions">
                 <button class="quiet" id="review-reject" type="button">수정 요청</button>
                 <button class="primary" id="review-approve" type="button">모의 승인</button>
               </div>
+              <p class="status" id="review-feedback" role="status" hidden></p>
             </div>
             <section class="exercise" id="exercise-panel" aria-labelledby="exercise-title" hidden>
               <div class="section-head"><h3 id="exercise-title">확인 문제</h3><span class="pill" id="exercise-level"></span></div>
@@ -69,8 +84,18 @@
                 <button class="primary" id="submit-exercise" type="submit">답 확인</button>
               </form>
               <p class="status" id="exercise-feedback" role="status"></p>
+              <p class="assessment" id="exercise-assessment" hidden></p>
             </section>
           </section>
+
+          <details class="card compare-card" id="compare-panel" hidden>
+            <summary>최근 두 응답 비교</summary>
+            <p class="section-note" id="compare-summary"></p>
+            <div class="compare-grid">
+              <div id="compare-before"></div>
+              <div id="compare-current"></div>
+            </div>
+          </details>
         </div>
 
         <aside class="context-flow" aria-label="학습 기록과 응답 근거">
@@ -84,7 +109,8 @@
               <div><dt>최근 정답</dt><dd id="current-score">확인 중</dd></div>
               <div><dt>기록 번호</dt><dd id="current-revision">—</dd></div>
             </dl>
-            <p class="section-note">질문할 때마다 MCP가 현재 기록을 읽어 와요.</p>
+            <ul class="attempts" id="current-attempts" aria-label="최근 풀이 결과" hidden></ul>
+            <p class="section-note" id="record-note">질문할 때마다 MCP가 현재 기록을 읽어 와요.</p>
           </section>
 
           <section class="card evidence-card" id="evidence-panel" aria-labelledby="evidence-title">

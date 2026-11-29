@@ -9,7 +9,7 @@ import sqlite3
 from fastmcp import FastMCP
 
 from config import DEFAULT_DB_PATH, DEFAULT_STUDENT_ID
-from demo_data import RECENT_LIMIT, find_exercise, format_history, open_existing, parse_fraction, public_exercise
+from demo_data import PRACTICE_EXPLANATIONS, RECENT_LIMIT, find_exercise, format_history, open_existing, parse_fraction, public_exercise
 
 
 mcp = FastMCP("fraction-tutor-system")
@@ -34,7 +34,7 @@ def get_student_profile(student_id: str) -> dict:
             if row is None:
                 return NO_RECORD
             return {key: row[key] for key in ("student_id", "grade", "progress")}
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError):
         return DB_UNAVAILABLE
 
 
@@ -45,7 +45,7 @@ def get_learning_history(student_id: str) -> dict:
         with closing(open_existing(DB_PATH)) as connection:
             row = lookup(connection, student_id)
             return NO_RECORD if row is None else format_history(row)
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError):
         return DB_UNAVAILABLE
 
 
@@ -59,9 +59,12 @@ def get_practice_exercise(student_id: str, topic: str, history_revision: int) ->
                 return NO_RECORD
             if row["revision"] != history_revision:
                 return {"error": "history_changed"}
-            exercise = find_exercise(topic, format_history(row)["level"], row["grade"])
-            return public_exercise(exercise) if exercise else {"error": "exercise_not_found"}
-    except sqlite3.Error:
+            history = format_history(row)
+            exercise = find_exercise(topic, history["level"], row["grade"])
+            if not exercise:
+                return {"error": "exercise_not_found"}
+            return {**public_exercise(exercise), "history_revision": history["revision"], "level_reason": history["level_reason"]}
+    except (sqlite3.Error, ValueError):
         return DB_UNAVAILABLE
 
 
@@ -90,13 +93,17 @@ def check_practice_answer(student_id: str, exercise_id: str, topic: str, answer:
             correct = submitted == parse_fraction(exercise[5])
             attempts = [*previous["attempts"][-(RECENT_LIMIT - 1):], correct]
             history = format_history(row, attempts, row["revision"] + 1)
-            result = {"is_correct": correct, "correct_answer": exercise[5], "next_level": history["level"], "history": history}
+            assessment = {"previous_revision": previous["revision"], "previous_level": previous["level"],
+                          "reason": "same_value" if correct else "different_value",
+                          "explanation": PRACTICE_EXPLANATIONS[exercise_id]}
+            result = {"is_correct": correct, "correct_answer": exercise[5], "next_level": history["level"],
+                      "history": history, "assessment": assessment}
             connection.execute("""
                 UPDATE students SET attempts = ?, revision = ?, last_run = ?, last_answer = ?, last_result = ?
                 WHERE student_id = ?
             """, (json.dumps(attempts), history["revision"], run_id, answer, json.dumps(result), student_id))
             return result
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError):
         return DB_UNAVAILABLE
 
 

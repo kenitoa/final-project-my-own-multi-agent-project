@@ -1,4 +1,5 @@
 from contextlib import closing
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -7,17 +8,25 @@ import unittest
 
 import config
 from demo_data import EXERCISES, get_demo_history, parse_fraction, set_demo_history
-from rag_tools import search_policy
+from rag_tools import retrieve, search_policy
 from tutor import TutorRuntime
 
 
 class DocumentTests(unittest.TestCase):
     def test_paraphrases_and_unsupported_operations(self):
         cases = (
+            ("분수에서 분자가 뭘 뜻해?", "meaning", "1.1"),
+            ("분수의 아래 숫자는 분모. 분모의 뜻을 알려 줘.", "meaning", "1.1"),
             ("윗숫자가 똑같은 분수 중 어느 쪽이 더 커?", "same_numerator", "1.3"),
             ("아랫숫자가 같은 분수는 어떤 게 더 큰지 알려줘.", "same_denominator", "1.2"),
             ("2/7과 5/7 중 뭐가 더 커?", "same_denominator", "1.2"),
+            ("3/4와 3/7 중 어떤 게 작아?", "same_numerator", "1.3"),
             ("2/3과 4/6은 같은 크기야?", "equivalent", "1.4"),
+            ("5분의 2와 같은 분수를 하나 만들어 줘.", "equivalent", "1.4"),
+            ("수직선에 4분의 3을 어디에 놓아?", "number_line", "1.5"),
+            ("½은 수직선 눈금에 어떻게 표시해?", "number_line", "1.5"),
+            ("5분의 13을 자연수와 분수로 써 줘.", "improper_mixed", "1.6"),
+            ("9/4는 대분수로 뭐라고 써?", "improper_mixed", "1.6"),
         )
         for query, expected_topic, section in cases:
             with self.subTest(query=query):
@@ -26,25 +35,53 @@ class DocumentTests(unittest.TestCase):
                 self.assertEqual(sources[0]["section"], section)
         self.assertEqual(search_policy("분모가 같은 분수의 덧셈은 어떻게 해?", 4), (None, []))
 
+    def test_boundaries_on_mixed_and_invalid_requests(self):
+        cases = {
+            "분모가 같은 분수 비교도 알려 주고 수직선에 표시하는 법도 알려 줘.": "ambiguous_topic",
+            "분모가 같은 두 분수 2/5와 4/7을 비교해 줘.": "fraction_mismatch",
+            "수직선에 3/0은 어디에 있어?": "invalid_fraction",
+            "수직선에 0분의 3은 어디에 있어?": "invalid_fraction",
+            "수직선에 1//4는 어디에 있어?": "invalid_fraction",
+            "수직선에 -1/4는 어디에 있어?": "outside_fraction_scope",
+            "수직선에 1/1000은 어디에 있어?": "outside_fraction_scope",
+            "분모가 같은 분수 1/4 + 2/4는 얼마야?": "no_evidence",
+            "1 1/2를 가분수로 바꾸고 싶어.": "no_evidence",
+            "1과 4분의 3을 가분수로 어떻게 바꿔?": "no_evidence",
+            "수직선에서 1 1/2가 어디야?": "outside_fraction_scope",
+            "심부름을 하고 싶어요.": "no_evidence",
+        }
+        for query, error in cases.items():
+            with self.subTest(query=query):
+                result = retrieve(query, 4)
+                self.assertEqual(result.error, error)
+                self.assertFalse(result.sources)
+
     def test_reindexes_when_document_changes(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "guide.md"
             text = config.DOC_FILE.read_text(encoding="utf-8")
             path.write_text(text, encoding="utf-8")
             _, sources = search_policy(config.CASES["neutral"], 4, path)
-            self.assertEqual(sources[0]["version"], "1.0.0")
-            path.write_text(text.replace("판본: 1.0.0", "판본: 1.0.10"), encoding="utf-8")
+            self.assertEqual(sources[0]["version"], "1.1.0")
+            old_hash = sources[0]["source_sha256"]
+            path.write_text(text.replace("판본: 1.1.0", "판본: 1.1.10"), encoding="utf-8")
             _, sources = search_policy(config.CASES["neutral"], 4, path)
-            self.assertEqual(sources[0]["version"], "1.0.10")
+            self.assertEqual(sources[0]["version"], "1.1.10")
+            self.assertNotEqual(sources[0]["source_sha256"], old_hash)
+            self.assertEqual(sources[0]["source_sha256"], sha256(path.read_bytes()).hexdigest())
 
     def test_answer_parser(self):
         self.assertEqual(parse_fraction("½"), parse_fraction("2/4"))
         self.assertEqual(parse_fraction("1과 3/4", mixed_only=True), parse_fraction("7/4"))
-        for answer in ("4/0", "1 4/4", "1 5/4", "곧 풀게요"):
+        self.assertEqual(parse_fraction("4분의 3"), parse_fraction("3/4"))
+        self.assertEqual(parse_fraction("1과 4분의 3", mixed_only=True), parse_fraction("7/4"))
+        for answer in ("4/0", "1 4/4", "1 5/4", "곧 풀게요", "-1/4"):
             with self.subTest(answer=answer), self.assertRaises(ValueError):
                 parse_fraction(answer)
         with self.assertRaises(ValueError):
             parse_fraction("3/4", denominator_required=20)
+        with self.assertRaises(ValueError):
+            parse_fraction("0 3/4", mixed_only=True)
 
 
 class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -55,6 +92,7 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_six_questions_with_four_emotion_styles(self):
         document = config.DOC_FILE.read_text(encoding="utf-8").splitlines()
+        source_hash = sha256(config.DOC_FILE.read_bytes()).hexdigest()
         expected_styles = {
             "중립": "출처 ·",
             "불안": "틀릴까 걱정될 수 있어.",
@@ -75,10 +113,16 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result["style"], config.STYLE_RULES[emotion])
                         source = result["sources"][0]
                         self.assertEqual(source["section"], f"1.{number}")
-                        excerpt = "\n".join(document[source["line_start"] - 1:source["line_end"]])
-                        self.assertIn(source["excerpt"], excerpt)
+                        self.assertLessEqual(source["line_start"], source["excerpt_line"])
+                        self.assertLessEqual(source["excerpt_line"], source["line_end"])
+                        self.assertEqual(source["excerpt"], document[source["excerpt_line"] - 1].removeprefix("핵심: "))
+                        self.assertEqual(source["source_sha256"], source_hash)
+                        self.assertEqual(source["excerpt"], result["facts"]["rule"])
+                        self.assertIn(result["facts"]["conclusion"], result["reply"])
                         self.assertIn(source["reference"], result["reply"])
                         self.assertIn(expected_styles[emotion], result["reply"])
+                        self.assertEqual(result["emotion_basis"], "none" if emotion == "중립" else "explicit")
+                        self.assertEqual(result["exercise"]["history_revision"], result["history"]["revision"])
                         self.assertEqual(
                             [(entry["tool"], entry["status"]) for entry in result["events"] if entry["tool"]],
                             [("get_student_profile", "ok"), ("get_learning_history", "ok"), ("search_policy", "ok"),
@@ -88,9 +132,49 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(approved["status"], "approved")
                         self.assertEqual(approved["reply"], result["reply"])
                 self.assertEqual(len({result["reply"] for result in responses}), len(config.EMOTIONS))
-                for key in ("profile", "history", "sources", "exercise"):
+                for key in ("profile", "history", "sources", "exercise", "facts"):
                     self.assertTrue(all(result[key] == responses[0][key] for result in responses))
             self.assertLessEqual(len(tutor.sessions), config.MAX_SESSIONS)
+
+    async def test_emotion_evidence_preferences_and_numeric_conclusions(self):
+        query = "5분의 2와 5분의 4 중 어느 것이 더 커?"
+        async with TutorRuntime(self.db) as tutor:
+            normal = await tutor.start(query)
+            anxious = await tutor.start(query + " 걱정이 돼요.")
+            self.assertEqual(anxious["emotion_evidence"], "걱정이 돼")
+            self.assertEqual(anxious["facts"], normal["facts"])
+            self.assertIn("2/5 < 4/5", anxious["facts"]["conclusion"])
+            self.assertTrue(anxious["opening"])
+            self.assertEqual(anxious["support"], anxious["sources"][0]["hint"])
+
+            negated = await tutor.start(query + " 걱정되지 않아. 안 지루해.")
+            self.assertEqual((negated["emotion"], negated["emotion_basis"], negated["emotion_evidence"]), ("중립", "negated", ""))
+            mixed = await tutor.start(query + " 답답해. 틀릴까 봐 걱정돼.")
+            self.assertEqual(mixed["emotion_basis"], "mixed")
+            self.assertTrue(mixed["uncertain"])
+            self.assertIn("어느 쪽이 편해?", mixed["support"])
+            for preference, field in (("example", "example"), ("hint", "hint")):
+                selected = await tutor.start(query + " 답답해. 틀릴까 봐 걱정돼.", explanation_preference=preference)
+                self.assertEqual(selected["support"], selected["sources"][0][field])
+                self.assertEqual(selected["facts"], mixed["facts"])
+                self.assertEqual(selected["exercise"], mixed["exercise"])
+
+            reported = await tutor.start(query + " 친구가 ‘지루해’라고 말했어.")
+            self.assertEqual(reported["emotion_basis"], "none")
+            forward = await tutor.start("1/8, 3/8, 5/8을 큰 순서로 써 줘.")
+            self.assertIn("5/8 > 3/8 > 1/8", forward["facts"]["conclusion"])
+            line = await tutor.start("수직선에 4분의 7을 어디에 표시해? 답답해.")
+            self.assertIn("오른쪽으로 7칸", line["facts"]["conclusion"])
+            new_equivalent = await tutor.start("5분의 2와 같은 분수를 하나 만들어 줘.")
+            self.assertIn("4/10", new_equivalent["facts"]["conclusion"])
+            target = await tutor.start("2/3를 분모가 12인 크기가 같은 분수로 바꿔.")
+            self.assertIn("8/12", target["facts"]["conclusion"])
+            impossible = await tutor.start("2/3를 분모가 8인 크기가 같은 분수로 바꿔.")
+            self.assertIn("만들 수 없어", impossible["facts"]["conclusion"])
+            distinct = await tutor.start("1/2와 3/4는 같은 크기야? 지루해.")
+            self.assertIn("크기가 달라", distinct["facts"]["conclusion"])
+            route = await tutor.start("미분 말고 분모가 같은 분수를 비교해 줘.")
+            self.assertEqual(route["status"], "awaiting_approval")
 
     async def test_system_data_change_approval_and_practice(self):
         async with TutorRuntime(self.db) as tutor:
@@ -101,6 +185,7 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             set_demo_history(self.db, "advanced")
             advanced = await tutor.start(config.CASES["neutral"])
             self.assertEqual((advanced["history"]["recent_correct"], advanced["exercise"]["exercise_id"]), (4, "D02"))
+            self.assertIn("4문제 중 4개", advanced["exercise"]["level_reason"])
             self.assertEqual(advanced["sources"], basic["sources"])
             self.assertNotEqual(advanced["history"]["revision"], basic["history"]["revision"])
             self.assertNotEqual(advanced["reply"], basic["reply"])
@@ -120,6 +205,9 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             graded = await tutor.submit_answer(draft["run_id"], "11/12")
             self.assertEqual(graded["status"], "graded")
             self.assertTrue(graded["is_correct"])
+            self.assertEqual(graded["assessment"]["previous_revision"], draft["history"]["revision"])
+            self.assertEqual(graded["assessment"]["reason"], "same_value")
+            self.assertIn("분모가 12", graded["assessment"]["explanation"])
             self.assertEqual(graded["history"]["revision"], draft["history"]["revision"] + 1)
             self.assertEqual(await tutor.submit_answer(draft["run_id"], "11/12"), graded)
             with self.assertRaises(ValueError):
@@ -129,6 +217,7 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await tutor.resume(draft["run_id"], "approve")
                 wrong = await tutor.submit_answer(draft["run_id"], "5/12")
                 self.assertFalse(wrong["is_correct"])
+                self.assertEqual(wrong["assessment"]["reason"], "different_value")
                 self.assertEqual(wrong["next_level"], "advanced" if new_attempt == 0 else "basic")
 
     async def test_safe_branches_on_missing_records_and_evidence(self):
@@ -144,6 +233,7 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     result = await tutor.start(config.CASES[case], student)
                     self.assertEqual((result["status"], result["error_code"]), (status, error))
                     self.assertFalse(result["sources"])
+                    self.assertIsNone(result["facts"])
                     self.assertIsNone(result["exercise"])
                     self.assertFalse(any(row["node"] == "write" for row in result["events"]))
             uncertain = await tutor.start(config.CASES["uncertain"])
@@ -167,14 +257,17 @@ class TutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((result["status"], result["error_code"]), ("needs_clarification", "document_unavailable"))
 
     async def test_practice_answers_match_verified_exercises(self):
+        answers_from_prompts = {"M01": "3/8", "M02": "6/10", "D01": "5/8", "D02": "11/12", "N01": "3/4",
+                                "N02": "5/6", "E01": "2/4", "E02": "15/20", "L01": "3/4", "L02": "10/12",
+                                "I01": "1 3/4", "I02": "2 3/5"}
         async with TutorRuntime(self.db) as tutor:
-            for exercise_id, topic, level, _, _, known_answer in EXERCISES:
+            for exercise_id, topic, level, _, _, _ in EXERCISES:
                 with self.subTest(exercise_id=exercise_id):
                     set_demo_history(self.db, level)
                     draft = await tutor.start(config.QUESTIONS[topic])
                     self.assertEqual(draft["exercise"]["exercise_id"], exercise_id)
                     self.assertNotIn("correct_answer", json.dumps(draft, ensure_ascii=False))
                     await tutor.resume(draft["run_id"], "approve")
-                    result = await tutor.submit_answer(draft["run_id"], known_answer)
+                    result = await tutor.submit_answer(draft["run_id"], answers_from_prompts[exercise_id])
                     self.assertEqual(result["status"], "graded")
                     self.assertTrue(result["is_correct"])

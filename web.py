@@ -82,7 +82,11 @@ async def ask(request):
     body = await read_json(request)
     message = text_field(body, "message", MAX_QUESTION_LENGTH)
     student_id = text_field(body, "student_id", 16)
-    return JSONResponse(await request.app.state.tutor.start(message, student_id))
+    preference = body.get("preference")
+    if preference not in (None, "example", "hint"):
+        raise HTTPException(400, "생활 예 또는 한 단계 힌트를 선택해 주세요.")
+    result = await request.app.state.tutor.start(message, student_id, explanation_preference=preference)
+    return JSONResponse(result)
 
 
 async def review(request):

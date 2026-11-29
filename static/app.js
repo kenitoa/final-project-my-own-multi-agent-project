@@ -13,19 +13,22 @@ const responseCard = $("response-card");
 const labels = {
   awaiting_approval: ["검토 대기", "pending"],
   approved: ["모의 승인 완료", ""],
+  graded: ["풀이 확인 완료", ""],
   rejected: ["수정 요청", "rejected"],
   handoff: ["모의 이관", "pending"],
   needs_clarification: ["추가 확인", "pending"],
 };
 const emotionNames = {
-  neutral: "중립",
-  anxious: "불안 표현",
-  anxiety: "불안 표현",
-  frustrated: "좌절 표현",
-  frustration: "좌절 표현",
-  bored: "지루함 표현",
-  boredom: "지루함 표현",
-  uncertain: "불확실",
+  중립: "중립",
+  불안: "불안 표현",
+  좌절: "좌절 표현",
+  지루함: "지루함 표현",
+};
+const emotionNotes = {
+  mixed: "여러 표현이 함께 나왔어요. 원하는 설명 방식을 골라 보세요.",
+  ambiguous: "표현만으로는 추정하기 어려워요. 원하는 설명 방식을 골라 보세요.",
+  negated: "질문에 감정을 부정하는 표현이 있었어요.",
+  none: "분류할 만한 감정 표현이 보이지 않았어요.",
 };
 const choiceTitles = new Map([
   [0, "분자와 분모의 뜻"],
@@ -35,6 +38,9 @@ const choiceTitles = new Map([
 
 let currentResult = null;
 let demoState = null;
+let lastSubmission = null;
+let lastComparable = null;
+let submissionNumber = 0;
 
 function setStatus(id, message, type = "") {
   const status = $(id);
@@ -69,6 +75,18 @@ function renderDemoState() {
   $("current-student").textContent = selected;
   $("current-score").textContent = history ? history.recent_correct + " / " + history.recent_total : "—";
   $("current-revision").textContent = history?.revision ?? "—";
+  const attempts = $("current-attempts");
+  attempts.replaceChildren(...(history?.attempts || []).map((correct, index) => {
+    const item = node("li", correct ? "✓" : "×", correct ? "" : "missed");
+    item.setAttribute("aria-label", (index + 1) + "번째 풀이 " + (correct ? "정답" : "오답"));
+    return item;
+  }));
+  attempts.hidden = !attempts.childElementCount;
+  const previousRevision = currentResult?.history?.revision;
+  const changed = history && selected === lastSubmission?.studentId && previousRevision != null && history.revision !== previousRevision;
+  $("record-note").textContent = changed && currentResult.status !== "graded"
+    ? "기록이 바뀌었어요. 질문을 다시 보내면 새 기록을 읽어요."
+    : "질문할 때마다 MCP가 현재 기록을 읽어 와요.";
 }
 
 function renderChoices(questions) {
@@ -98,22 +116,23 @@ function syncChoices() {
 function showEvidence(result) {
   $("evidence-empty").hidden = true;
   $("evidence-content").hidden = false;
-  const emotion = result.uncertain ? "추정하기 어려움" : emotionNames[result.emotion] || result.emotion || "확인할 표현 없음";
-  const cue = Array.isArray(result.emotion_evidence) ? result.emotion_evidence.join(", ") : result.emotion_evidence;
-  $("emotion-summary").replaceChildren(
-    node("h3", "마음 표현 · " + emotion),
-    node("p", cue ? "살펴본 표현  “" + cue + "”" : "질문에 나타난 단서를 바탕으로 살폈어요."),
-  );
+  const emotion = $("emotion-summary");
+  const cue = result.emotion_evidence;
+  emotion.replaceChildren(node("h3", "마음 표현 · " + emotionName(result)));
+  if (cue) emotion.append(node("p", "살펴본 표현  “" + cue + "”"));
+  const note = emotionNotes[result.emotion_basis];
+  if (note) emotion.append(node("p", note));
 
   const sources = $("source-list");
   sources.replaceChildren();
   for (const source of result.sources || []) {
     const item = node("div", "", "source-entry");
     item.append(
-      node("strong", [source.title, source.section].filter(Boolean).join(" · ")),
+      node("strong", [source.title, source.section + "절", source.section_name].filter(Boolean).join(" · ")),
       node("p", source.excerpt),
     );
-    const citation = [source.reference, source.version ? "판본 " + source.version : ""].filter(Boolean).join(" · ");
+    const location = source.path && source.excerpt_line ? source.path + ":" + source.excerpt_line : source.path;
+    const citation = ["판본 " + source.version, location].filter(Boolean).join(" · ");
     if (citation) item.append(node("p", citation));
     sources.append(item);
   }
@@ -130,6 +149,7 @@ function showEvidence(result) {
   }
   if (result.exercise) {
     rows.push("연습문제 " + result.exercise.exercise_id + " · " + levelName(result.exercise.level));
+    if (result.exercise.level_reason) rows.push(result.exercise.level_reason);
   }
   if (!rows.length) rows.push("이번에 확인한 학습 기록이 없어요.");
   $("system-summary").replaceChildren(...rows.map((row) => node("p", row)));
@@ -140,8 +160,59 @@ function showEvidence(result) {
   }));
 }
 
+function emotionName(result) {
+  return result.uncertain ? "판단 보류" : emotionNames[result.emotion] || result.emotion || "확인할 표현 없음";
+}
+
 function levelName(level) {
   return level === "advanced" ? "심화" : "기초";
+}
+
+function renderCompareSide(id, title, run) {
+  $(id).replaceChildren(
+    node("h3", title + " · 질문 " + run.number),
+    node("p", run.message, "compare-ask"),
+    node("p", "마음 표현 " + run.emotion),
+    node("p", "문서 " + run.section + "절 · 판본 " + run.version),
+    node("p", "기록 " + run.revision + " · 정답 " + run.score),
+    node("p", "문제 " + run.exercise + " · " + run.level),
+    node("p", run.support, "compare-support"),
+  );
+}
+
+function compareWithPrevious(result, submission) {
+  const panel = $("compare-panel");
+  panel.hidden = true;
+  if (!result.facts || !result.history || !result.exercise || !result.sources.length) {
+    lastComparable = null;
+    return;
+  }
+  const {section, version, document_id, source_sha256} = result.sources[0];
+  const {revision, recent_correct, recent_total} = result.history;
+  const current = {
+    ...submission, topic: result.topic, emotion: emotionName(result),
+    section, version, document_id, source_sha256, revision,
+    score: recent_correct + "/" + recent_total, exercise: result.exercise.exercise_id,
+    level: levelName(result.exercise.level),
+    rule: result.facts.rule, conclusion: result.facts.conclusion,
+    support: [result.opening, result.support].filter(Boolean).join(" "),
+  };
+  const before = lastComparable;
+  lastComparable = current;
+  if (!before || before.topic !== current.topic || before.studentId !== current.studentId) return;
+  renderCompareSide("compare-before", "이전", before);
+  renderCompareSide("compare-current", "현재", current);
+  const sameSource = before.document_id === document_id && before.section === section &&
+    before.version === version && before.source_sha256 === source_sha256;
+  const sameFinding = before.rule === current.rule && before.conclusion === current.conclusion;
+  const text = [
+    sameSource ? "문서 근거 같음" : "문서 근거 바뀜",
+    sameFinding ? "수학 설명 같음" : "수학 설명 바뀜",
+    before.revision === revision ? "학습 기록 같음" : "학습 기록 바뀜",
+    before.exercise === current.exercise ? "확인 문제 같음" : "확인 문제 바뀜",
+  ];
+  $("compare-summary").textContent = text.join(" · ");
+  panel.hidden = false;
 }
 
 function showResult(result) {
@@ -150,8 +221,19 @@ function showResult(result) {
   const status = $("response-status");
   status.textContent = label;
   status.className = theme ? "pill " + theme : "pill";
-  $("response-text").textContent = result.reply;
+  const facts = result.facts;
+  const structured = Boolean(facts?.rule) && ["awaiting_approval", "approved", "graded"].includes(result.status);
+  $("response-text").textContent = structured ? result.opening || "" : result.reply;
+  $("response-text").hidden = !$("response-text").textContent;
+  $("math-finding").hidden = !structured;
+  $("math-rule").textContent = structured ? facts.rule : "";
+  $("math-conclusion").textContent = structured && facts.conclusion !== facts.rule ? facts.conclusion || "" : "";
+  $("math-conclusion").hidden = !$("math-conclusion").textContent;
+  $("response-support").textContent = structured ? result.support || "" : "";
+  $("response-support").hidden = !$("response-support").textContent;
+  $("preference-actions").hidden = !structured || !result.uncertain || Boolean(lastSubmission?.preference);
   $("review-panel").hidden = result.status !== "awaiting_approval";
+  $("review-feedback").hidden = true;
   const exercisePanel = $("exercise-panel");
   const exercise = result.exercise;
   exercisePanel.hidden = !exercise || !["awaiting_approval", "approved"].includes(result.status);
@@ -162,14 +244,13 @@ function showResult(result) {
   }
   answerInput.value = "";
   setStatus("exercise-feedback", "");
+  $("exercise-assessment").hidden = true;
   showEvidence(result);
   responseCard.hidden = false;
 }
 
-$("question-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
+async function submitQuestion(message, studentId, preference) {
   if (askButton.disabled) return;
-  const message = question.value.trim();
   if (!message) {
     setStatus("request-status", "궁금한 내용을 적어 주세요.", "error");
     question.focus();
@@ -178,15 +259,33 @@ $("question-form").addEventListener("submit", async (event) => {
   askButton.disabled = true;
   setStatus("request-status", "분수 자료와 학습 기록을 살펴보고 있어요.");
   try {
-    showResult(await api("ask", {message, student_id: student.value.trim().toUpperCase() || "S001"}));
-    setStatus("request-status", "");
+    const result = await api("ask", {message, student_id: studentId, preference});
+    lastSubmission = {message, studentId, preference, number: ++submissionNumber};
+    $("executed-question").textContent = message;
+    $("executed-run").textContent = "질문 " + submissionNumber + " · " + result.run_id.slice(0, 8);
+    showResult(result);
+    compareWithPrevious(result, lastSubmission);
+    renderDemoState();
+    setStatus("request-status", "질문 " + submissionNumber + " 실행 완료", "success");
     responseCard.focus();
   } catch (error) {
     setStatus("request-status", error.message, "error");
   } finally {
     askButton.disabled = false;
   }
+}
+
+$("question-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  submitQuestion(question.value.trim(), student.value.trim().toUpperCase() || "S001");
 });
+
+function requestPreferredExplanation(preference) {
+  if (!lastSubmission) return;
+  question.value = lastSubmission.message;
+  syncChoices();
+  submitQuestion(lastSubmission.message, lastSubmission.studentId, preference);
+}
 
 async function review(decision) {
   if (!currentResult || reviewButtons.some((button) => button.disabled)) return;
@@ -200,7 +299,8 @@ async function review(decision) {
       else responseCard.focus();
     }
   } catch (error) {
-    setStatus("request-status", error.message, "error");
+    setStatus("review-feedback", error.message, "error");
+    $("review-feedback").hidden = false;
   } finally {
     for (const button of reviewButtons) button.disabled = false;
   }
@@ -224,9 +324,19 @@ $("exercise-form").addEventListener("submit", async (event) => {
       $("exercise-panel").classList.toggle("locked", result.status === "graded");
       const theme = result.status !== "graded" ? "error" : result.is_correct ? "success" : "";
       setStatus("exercise-feedback", feedback, theme);
+      const assessment = result.assessment;
+      $("exercise-assessment").textContent = assessment?.explanation && !feedback.includes(assessment.explanation)
+        ? assessment.explanation : "";
+      $("exercise-assessment").hidden = !$("exercise-assessment").textContent;
+      if (result.status === "graded") {
+        currentResult.status = result.status;
+        $("response-status").textContent = labels.graded[0];
+      }
     }
-    demoState = await api("demo");
-    renderDemoState();
+    if (result.status === "graded" && result.profile?.student_id === demoState?.student_id) {
+      demoState.history = result.history;
+      renderDemoState();
+    }
   } catch (error) {
     setStatus("exercise-feedback", error.message, "error");
   } finally {
@@ -251,7 +361,7 @@ async function changeDemo(level) {
 
 question.addEventListener("input", syncChoices);
 question.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") $("question-form").requestSubmit();
+  if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key === "Enter") $("question-form").requestSubmit();
 });
 student.addEventListener("input", renderDemoState);
 $("open-demo").addEventListener("click", () => settings.showModal());
@@ -259,6 +369,8 @@ $("review-approve").addEventListener("click", () => review("approve"));
 $("review-reject").addEventListener("click", () => review("reject"));
 $("demo-basic").addEventListener("click", () => changeDemo("basic"));
 $("demo-advanced").addEventListener("click", () => changeDemo("advanced"));
+$("prefer-example").addEventListener("click", () => requestPreferredExplanation("example"));
+$("prefer-hint").addEventListener("click", () => requestPreferredExplanation("hint"));
 
 api("demo").then((data) => {
   demoState = data;

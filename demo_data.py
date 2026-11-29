@@ -14,6 +14,8 @@ from config import DEFAULT_DB_PATH, DEFAULT_STUDENT_ID
 
 DEMO_ATTEMPTS = {"basic": (False, True, False, False), "advanced": (True, True, True, True)}
 RECENT_LIMIT = 4
+MIN_CHALLENGE_ATTEMPTS = 3
+CHALLENGE_PERCENT = 75
 PROFILES = (
     (DEFAULT_STUDENT_ID, 4, "분수의 크기 비교", DEMO_ATTEMPTS["basic"]),
     ("S002", 3, "분자와 분모", (True, False, True, True)),
@@ -32,6 +34,24 @@ EXERCISES = (
     ("I01", "improper_mixed", "basic", 4, "7/4를 대분수로 바꿔 보자. 예시처럼 자연수와 분수를 띄어 써 봐.", "1 3/4"),
     ("I02", "improper_mixed", "advanced", 4, "13/5를 대분수로 바꿔 보자. 자연수와 분수를 띄어 써 봐.", "2 3/5"),
 )
+PRACTICE_EXPLANATIONS = {
+    "M01": "전체가 8조각이고 그중 3조각을 고르니까 3/8이야.",
+    "M02": "10조각에서 4조각을 먹으면 6조각이 남아서 6/10이야.",
+    "D01": "분모가 8로 같고, 분자는 5가 3보다 커서 5/8이 더 커.",
+    "D02": "분모가 12로 같고, 7과 5와 11 중 11이 가장 커서 11/12가 가장 커.",
+    "N01": "똑같이 3조각을 고를 때 4등분한 조각이 8등분한 조각보다 커서 3/4가 더 커.",
+    "N02": "고르는 조각은 모두 5개야. 6등분한 한 조각이 가장 커서 5/6이 가장 커.",
+    "E01": "1/2의 위와 아래에 각각 2를 곱하면 2/4가 돼.",
+    "E02": "4에 5를 곱하면 20이 돼. 위의 3에도 5를 곱해서 15/20이야.",
+    "L01": "한 칸은 1/4이므로 0에서 세 칸 가면 3/4야.",
+    "L02": "한 칸은 1/12이므로 0에서 열 칸 가면 10/12야.",
+    "I01": "7/4에는 4/4 한 묶음과 3/4가 들어 있어. 그래서 1과 3/4야.",
+    "I02": "13/5에는 5/5 두 묶음과 3/5가 들어 있어. 그래서 2와 3/5야.",
+}
+
+ANSWER = re.compile(r"(?:(?P<whole>[0-9]{1,3})(?:\s+|\s*과\s*))?"
+                    r"(?:(?P<n>[0-9]{1,3})\s*/\s*(?P<d>[0-9]{1,3})|"
+                    r"(?P<kd>[0-9]{1,3})\s*분의\s*(?P<kn>[0-9]{1,3}))")
 
 
 def open_existing(path: Path) -> sqlite3.Connection:
@@ -55,19 +75,28 @@ def initialize_demo_db(path: Path = DEFAULT_DB_PATH) -> None:
         """, ((student_id, grade, progress, json.dumps(attempts)) for student_id, grade, progress, attempts in PROFILES))
 
 
-def select_level(attempts: list[bool] | tuple[bool, ...]) -> str:
-    return "advanced" if len(attempts) >= 3 and sum(attempts) * 4 >= len(attempts) * 3 else "basic"
-
-
 def format_history(row, attempts=None, revision=None) -> dict:
     if attempts is None:
         attempts = json.loads(row["attempts"])
+    if not isinstance(attempts, list) or len(attempts) > RECENT_LIMIT or any(type(value) is not bool for value in attempts):
+        raise ValueError("가상 학습 이력 형식이 올바르지 않습니다.")
+    recent_total = len(attempts)
+    recent_correct = sum(attempts)
+    level = "basic"
+    if recent_total < MIN_CHALLENGE_ATTEMPTS:
+        reason = f"풀이가 {MIN_CHALLENGE_ATTEMPTS}개 모일 때까지 기본 문제를 풀어요."
+    elif recent_correct * 100 >= recent_total * CHALLENGE_PERCENT:
+        level = "advanced"
+        reason = f"최근 {recent_total}문제 중 {recent_correct}개를 맞혀 도전 문제를 골랐어요."
+    else:
+        reason = f"최근 {recent_total}문제 중 {recent_correct}개를 맞혀 기본 문제를 더 연습해요."
     return {
         "revision": row["revision"] if revision is None else revision,
         "attempts": attempts,
-        "recent_correct": sum(attempts),
-        "recent_total": len(attempts),
-        "level": select_level(attempts),
+        "recent_correct": recent_correct,
+        "recent_total": recent_total,
+        "level": level,
+        "level_reason": reason,
     }
 
 
@@ -100,19 +129,21 @@ def public_exercise(row: tuple) -> dict:
 
 def parse_fraction(value: str, *, mixed_only: bool = False, denominator_required: int | None = None) -> Fraction:
     normalized = unicodedata.normalize("NFKC", value).replace("⁄", "/").strip()
-    match = re.fullmatch(r"(?:(\d{1,3})(?:\s+|\s*과\s*))?(\d{1,3})\s*/\s*(\d{1,3})", normalized)
+    match = ANSWER.fullmatch(normalized)
     if not match:
-        raise ValueError("분수는 3/4, 대분수는 1 3/4처럼 써 줘.")
-    whole, numerator, denominator = match.groups()
-    if int(denominator) == 0:
+        raise ValueError("분수는 3/4나 4분의 3으로, 대분수는 1 3/4처럼 써 줘.")
+    whole = int(match["whole"] or 0)
+    numerator = int(match["n"] or match["kn"])
+    denominator = int(match["d"] or match["kd"])
+    if denominator == 0:
         raise ValueError("분모에 0을 쓸 수 없어.")
-    if mixed_only and whole is None:
+    if mixed_only and whole == 0:
         raise ValueError("대분수로 써야 해. 자연수와 분수 부분을 띄어 써 줘.")
-    if denominator_required is not None and int(denominator) != denominator_required:
+    if denominator_required is not None and denominator != denominator_required:
         raise ValueError(f"이번 문제에서는 분모를 {denominator_required}으로 써 줘.")
-    if whole is not None and not 0 < int(numerator) < int(denominator):
+    if match["whole"] is not None and not 0 < numerator < denominator:
         raise ValueError("대분수의 분수 부분은 0보다 크고 1보다 작게 써 줘.")
-    return int(whole or 0) + Fraction(int(numerator), int(denominator))
+    return whole + Fraction(numerator, denominator)
 
 
 def main():
